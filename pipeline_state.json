@@ -1,0 +1,270 @@
+{
+  "current_version": 4,
+  "last_retrain_at": "2026-09-25T14:23:59.707792+00:00",
+  "history": [
+    {
+      "version": 1,
+      "timestamp": "20260925T094033Z",
+      "n_new_candidates_used": 119,
+      "n_total_training_rows": 4119,
+      "filter_report": {
+        "input_rows": 120,
+        "dropped": {
+          "missing_values": 0,
+          "out_of_range_avg_rating": 0,
+          "out_of_range_cancellation_rate": 0,
+          "out_of_range_sentiment_score": 0,
+          "out_of_range_acceptance_rate": 0,
+          "insufficient_history": 1,
+          "duplicate_ride_id": 0
+        },
+        "output_rows": 119
+      },
+      "best_cv_roc_auc": 0.9766,
+      "best_params": {
+        "subsample": 0.9,
+        "scale_pos_weight": 0.26310947562097514,
+        "n_estimators": 150,
+        "max_depth": 3,
+        "learning_rate": 0.1,
+        "colsample_bytree": 0.9
+      },
+      "new_model_metrics": {
+        "accuracy": 0.914,
+        "precision": 0.9745,
+        "recall": 0.9156,
+        "f1": 0.9442,
+        "roc_auc": 0.9774,
+        "confusion_matrix": [
+          [
+            187,
+            19
+          ],
+          [
+            67,
+            727
+          ]
+        ]
+      },
+      "current_model_metrics": {
+        "accuracy": 0.926,
+        "precision": 0.9604,
+        "recall": 0.9458,
+        "f1": 0.953,
+        "roc_auc": 0.9733,
+        "confusion_matrix": [
+          [
+            175,
+            31
+          ],
+          [
+            43,
+            751
+          ]
+        ]
+      },
+      "promoted": false,
+      "model_version_path": "/sessions/rcw-01efj762fmp4x1lpmhhz6xxx/mnt/RP/retraining_pipeline/models_versions/trust_model_xgb_v1_20260925T094033Z.pkl",
+      "scaler_version_path": "/sessions/rcw-01efj762fmp4x1lpmhhz6xxx/mnt/RP/retraining_pipeline/models_versions/trust_scaler_v1_20260925T094033Z.pkl",
+      "deployment": "rejected"
+    },
+    {
+      "version": 2,
+      "timestamp": "20260925T095544Z",
+      "n_new_candidates_used": 119,
+      "n_total_training_rows": 4119,
+      "filter_report": {
+        "input_rows": 120,
+        "dropped": {
+          "missing_values": 0,
+          "out_of_range_avg_rating": 0,
+          "out_of_range_cancellation_rate": 0,
+          "out_of_range_sentiment_score": 0,
+          "out_of_range_acceptance_rate": 0,
+          "insufficient_history": 1,
+          "duplicate_ride_id": 0
+        },
+        "output_rows": 119
+      },
+      "best_cv_roc_auc": 0.9767,
+      "best_params": {
+        "subsample": 0.9,
+        "scale_pos_weight": 0.2619485294117647,
+        "n_estimators": 150,
+        "max_depth": 3,
+        "learning_rate": 0.1,
+        "colsample_bytree": 0.9
+      },
+      "new_model_metrics": {
+        "accuracy": 0.92,
+        "precision": 0.9786,
+        "recall": 0.9194,
+        "f1": 0.9481,
+        "roc_auc": 0.9791,
+        "confusion_matrix": [
+          [
+            190,
+            16
+          ],
+          [
+            64,
+            730
+          ]
+        ]
+      },
+      "current_model_metrics": {
+        "accuracy": 0.926,
+        "precision": 0.9604,
+        "recall": 0.9458,
+        "f1": 0.953,
+        "roc_auc": 0.9733,
+        "confusion_matrix": [
+          [
+            175,
+            31
+          ],
+          [
+            43,
+            751
+          ]
+        ]
+      },
+      "promoted": true,
+      "model_version_path": "/Users/tharushidewangi/development/RP/retraining_pipeline/models_versions/trust_model_xgb_v2_20260925T095544Z.pkl",
+      "scaler_version_path": "/Users/tharushidewangi/development/RP/retraining_pipeline/models_versions/trust_scaler_v2_20260925T095544Z.pkl",
+      "deployment": "promoted"
+    },
+    {
+      "version": 3,
+      "timestamp": "20260925T095714Z",
+      "n_new_candidates_used": 119,
+      "n_total_training_rows": 4119,
+      "filter_report": {
+        "input_rows": 120,
+        "dropped": {
+          "missing_values": 0,
+          "out_of_range_avg_rating": 0,
+          "out_of_range_cancellation_rate": 0,
+          "out_of_range_sentiment_score": 0,
+          "out_of_range_acceptance_rate": 0,
+          "insufficient_history": 1,
+          "duplicate_ride_id": 0
+        },
+        "output_rows": 119
+      },
+      "best_cv_roc_auc": 0.9767,
+      "best_params": {
+        "subsample": 0.9,
+        "scale_pos_weight": 0.2619485294117647,
+        "n_estimators": 150,
+        "max_depth": 3,
+        "learning_rate": 0.1,
+        "colsample_bytree": 0.9
+      },
+      "new_model_metrics": {
+        "accuracy": 0.92,
+        "precision": 0.9786,
+        "recall": 0.9194,
+        "f1": 0.9481,
+        "roc_auc": 0.9791,
+        "confusion_matrix": [
+          [
+            190,
+            16
+          ],
+          [
+            64,
+            730
+          ]
+        ]
+      },
+      "current_model_metrics": {
+        "accuracy": 0.92,
+        "precision": 0.9786,
+        "recall": 0.9194,
+        "f1": 0.9481,
+        "roc_auc": 0.9791,
+        "confusion_matrix": [
+          [
+            190,
+            16
+          ],
+          [
+            64,
+            730
+          ]
+        ]
+      },
+      "promoted": true,
+      "model_version_path": "/Users/tharushidewangi/development/RP/retraining_pipeline/models_versions/trust_model_xgb_v3_20260925T095714Z.pkl",
+      "scaler_version_path": "/Users/tharushidewangi/development/RP/retraining_pipeline/models_versions/trust_scaler_v3_20260925T095714Z.pkl",
+      "deployment": "promoted"
+    },
+    {
+      "version": 4,
+      "timestamp": "20260925T142359Z",
+      "n_new_candidates_used": 120,
+      "n_total_training_rows": 4120,
+      "filter_report": {
+        "input_rows": 120,
+        "dropped": {
+          "missing_values": 0,
+          "out_of_range_avg_rating": 0,
+          "out_of_range_cancellation_rate": 0,
+          "out_of_range_sentiment_score": 0,
+          "out_of_range_acceptance_rate": 0,
+          "insufficient_history": 0,
+          "duplicate_ride_id": 0
+        },
+        "output_rows": 120
+      },
+      "best_cv_roc_auc": 0.977,
+      "best_params": {
+        "subsample": 0.9,
+        "scale_pos_weight": 0.2641914697760049,
+        "n_estimators": 150,
+        "max_depth": 3,
+        "learning_rate": 0.1,
+        "colsample_bytree": 0.9
+      },
+      "new_model_metrics": {
+        "accuracy": 0.915,
+        "precision": 0.9771,
+        "recall": 0.9144,
+        "f1": 0.9447,
+        "roc_auc": 0.9782,
+        "confusion_matrix": [
+          [
+            189,
+            17
+          ],
+          [
+            68,
+            726
+          ]
+        ]
+      },
+      "current_model_metrics": {
+        "accuracy": 0.92,
+        "precision": 0.9786,
+        "recall": 0.9194,
+        "f1": 0.9481,
+        "roc_auc": 0.9791,
+        "confusion_matrix": [
+          [
+            190,
+            16
+          ],
+          [
+            64,
+            730
+          ]
+        ]
+      },
+      "promoted": true,
+      "model_version_path": "/Users/tharushidewangi/development/RP/retraining_pipeline/models_versions/trust_model_xgb_v4_20260925T142359Z.pkl",
+      "scaler_version_path": "/Users/tharushidewangi/development/RP/retraining_pipeline/models_versions/trust_scaler_v4_20260925T142359Z.pkl",
+      "deployment": "promoted"
+    }
+  ]
+}

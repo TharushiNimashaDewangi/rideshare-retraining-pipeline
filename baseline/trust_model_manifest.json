@@ -1,0 +1,74 @@
+{
+  "model_name": "trust_prediction",
+  "model_version": "trust-v2.0",
+  "notebook": "trust_model_v2.0.ipynb",
+  "trained_at_utc": "2026-11-10T07:50:11Z",
+  "algorithm": "XGBoost (tuned with RandomizedSearchCV, SMOTE inside each CV fold)",
+  "n_rows": 20000,
+  "seed": 42,
+  "split": {
+    "train": 12000,
+    "val": 4000,
+    "test": 4000
+  },
+  "features": [
+    "avg_rating",
+    "completed_trips",
+    "cancellation_rate",
+    "sentiment_score",
+    "complaint_count",
+    "account_age_days",
+    "acceptance_rate",
+    "log_trips",
+    "log_age",
+    "log_complaints",
+    "rating_x_acceptance",
+    "cancel_x_complaints",
+    "sentiment_x_rating"
+  ],
+  "output": "trust_score = P(trustworthy); tiers high >= 0.70, medium >= 0.40, low < 0.40",
+  "tier_thresholds": {
+    "high": 0.7,
+    "medium": 0.4
+  },
+  "best_params": {
+    "subsample": 0.6,
+    "reg_lambda": 0.5,
+    "reg_alpha": 0.01,
+    "n_estimators": 400,
+    "min_child_weight": 2,
+    "max_depth": 3,
+    "learning_rate": 0.05,
+    "gamma": 0.2,
+    "colsample_bytree": 0.8
+  },
+  "test_metrics_threshold_0_5": {
+    "Accuracy": 0.9163,
+    "Precision": 0.9641,
+    "Recall": 0.9301,
+    "F1": 0.9468,
+    "ROC-AUC": 0.9734
+  },
+  "model_file_md5": "21a18601f61d04445ce10ed16038099d",
+  "library_versions": {
+    "scikit-learn": "1.6.1",
+    "xgboost": "3.4.1",
+    "imbalanced-learn": "0.14.2"
+  },
+  "note": "Manifest written after training from the Colab run outputs (trust_test_comparison.csv) and the saved model's parameters; the v2.0 notebook does not write a manifest itself.",
+  "training_ranges": {
+    "completed_trips": [
+      0,
+      499
+    ],
+    "complaint_count": [
+      0,
+      13
+    ],
+    "account_age_days": [
+      1,
+      1094
+    ]
+  },
+  "training_ranges_note": "Range of each unbounded input in the 20,000-record training dataset. Inputs outside it are still scored, but the response carries an input warning because tree models do not extrapolate."
+}

@@ -1,171 +1,88 @@
-# Continuous Retraining Pipeline — Trust Prediction Model
+# Trust Model Retraining Pipeline (version 2)
 
-Implements the project's Continuous Learning Pipeline requirement: store
-completed-ride outcomes in Firebase, collect new validated records,
-automatically retrain once >= 100 new validated records accumulate,
-validate data quality, version trained models, compare a newly trained
-model against the current production model, and deploy only if it
-improves.
+Retrains the Trust Prediction Model when enough new rated-ride records have
+been collected, and replaces the production model only if the new one passes a
+fixed promotion rule.
 
-## The label problem (read this first)
+## Files
 
-No real, independently-observed ground-truth trust label exists anywhere
-in this system. Firestore stores only 7 raw behavioural fields
-(`avg_rating`, `completed_trips`, `cancellation_rate`, `sentiment_score`,
-`complaint_count`, `account_age_days`, `acceptance_rate`) plus the live
-model's own `trust_score` prediction — nothing reflecting a verified
-incident or report. This is true of the *original* 5,000-row training
-dataset too: its `trust_label` column is exactly `1 if trust_score >= 0.5
-else 0` (verified: 100% agreement), and `trust_score` itself was built
-from a hand-crafted weighted composite of those same 7 features (fitting
-a linear regression of `trust_score` against normalised features on the
-real dataset gets R² = 0.952 — the recovered weights land close to what
-`Colab implementation/model explanation special.pdf` already documents:
-30% avg_rating stated vs. 33.2% recovered, 20% cancellation_rate stated
-vs. 23.0% recovered).
+| File | Purpose |
+|---|---|
+| `retrain_trust_model.py` | The pipeline (9 stages, below) |
+| `trust_data.py` | Base dataset, the 13 features and the 60/20/20 split, copied from `trust_model_v2.0.ipynb` |
+| `label_formula.py` | Proxy trust label for new records (the dataset's own formula, without noise) |
+| `model_store.py` | Storage: a local folder, or a Cloud Storage bucket when `MODEL_BUCKET` is set |
+| `baseline/` | `trust-v2.0` model, scaler and manifest: the starting production model |
+| `test_retrain_pipeline.py` | 22 offline checks (23 with `--full`) |
+| `Dockerfile`, `requirements.txt` | Image for the Cloud Run Job; library versions match Colab |
+| `_v1_archive/` | Pipeline version 1 (September 2026) and its run history, kept for the record |
 
-So this was never a system with real ground-truth trust labels — it's a
-research-scale, non-commercial simulation, and that's a reasonable thing
-for an MSc project to be. The pipeline's job is to stay honest about that
-rather than pretend otherwise. `label_formula.py` reapplies the SAME
-reconstructed weighted formula to new production records, independent of
-the live model's own prediction (labelling with the model's own output
-would be circular — it would just learn to agree with itself more).
+## Stages
 
-**Disclosed limitation, worth citing directly in the thesis limitations
-section:** this is a proxy label, not a verified ground truth. The
-real-world replacement would be a "report this user" feature — if a
-rider or driver reports someone for a safety/behaviour issue, that's a
-genuinely independent signal (`label=0`), with everyone who accumulates
-trips without ever being reported serving as `label=1`. Not built here;
-flagged as future work.
-
-## The 9 stages
-
-| # | Stage | Where |
+| # | Stage | What happens |
 |---|---|---|
-| 1 | Export | `export_new_candidates()` — unconsumed `training_candidates` docs from Firestore |
-| 2 | Filter / validate | `filter_and_validate()` — ranges, missing fields, duplicate `ride_id`, insufficient history |
-| 3 | Feature engineering | `build_trust_features()` — copied verbatim from `main.py`, same 13 features, same order |
-| 4 | Label derivation | `label_formula.derive_trust_label()` — the reconstructed weighted formula |
-| 5 | Retrain | `RandomizedSearchCV` (15 iters, 5-fold `StratifiedKFold`, `scoring="roc_auc"`) over `XGBClassifier`, combining the original dataset's training portion with validated new candidates |
-| 6 | Evaluate | accuracy / precision / recall / F1 / ROC-AUC / confusion matrix on the **golden test set** |
-| 7 | Version | `models_versions/trust_model_xgb_v{N}_{timestamp}.pkl` + scaler, full run metadata appended to `pipeline_state.json` |
-| 8 | Compare | current production model evaluated on the *same* golden test set |
-| 9 | Deploy-if-better | promote only if new ROC-AUC and F1 are each within `TOLERANCE` (0.005) of, or better than, current — else leave production untouched |
+| 1 | Export | Unconsumed `training_candidates` documents are read from Firestore |
+| 2 | Validate | Missing or non-numeric values, out-of-range values and users with no completed trip are removed; duplicates of the same (user, ride) are reduced to one |
+| 3 | Trigger | The run continues only if at least **100 validated** records remain |
+| 4 | Label | Proxy label from `label_formula.py` |
+| 5 | Retrain | 12,000 base training rows + new records; SMOTE and RobustScaler inside each of 5 CV folds; RandomizedSearchCV, 60 candidates, same search space as the notebook |
+| 6 | Evaluate | On the fixed 4,000-record golden test set |
+| 7 | Version | Candidate saved as `trust-v2.0-rN` (model, scaler, manifest), promoted or not |
+| 8 | Compare | Current production model evaluated on the same golden set |
+| 9 | Deploy | Promoted only if it passes the promotion rule |
 
-## The golden test set
+## Promotion rule
 
-Carved out **once**, on the pipeline's first run, from the original
-5,000-row dataset (`test_size=0.2`, `random_state=42`, stratified) and
-persisted to `golden_test_set.csv` + `golden_test_indices.json`. It never
-changes across future retrains, however much new data accumulates — this
-is what makes "new model vs. current model" comparisons meaningful over
-time rather than comparing against a shifting target.
+A candidate becomes the production model only if both hold:
 
-**Bug caught during development, worth documenting:** the first
-implementation reconstructed "everything in the original dataset that
-is NOT in the golden test set" by matching row *content* after a
-CSV round-trip (a merge/anti-join). This silently failed for most rows
-— floating-point values lose just enough precision in CSV
-serialisation that an "exact match" no longer holds — so the training
-portion ballooned back up toward the full dataset instead of excluding
-the golden rows (caught because `n_total_training_rows` came out as
-5002 instead of the expected ~4119, and a promoted model's suspiciously
-high 0.994 golden-set ROC-AUC turned out to be data leakage: golden rows
-had leaked back into training). Fixed by persisting the golden set's
-original row *indices* instead and reconstructing the training portion
-with `full_df.drop(index=golden_indices)` — exact regardless of float
-precision. `test_retrain_pipeline_dryrun.py` asserts the split is exact
-and non-overlapping on every run specifically to catch a regression of
-this bug.
+1. its ROC-AUC is at least the current production model's, and
+2. neither its ROC-AUC nor its F1 is more than 0.005 below the best value any
+   production model has reached.
 
-## Capture: the missing piece this pipeline depends on
+Rule 1 means production ROC-AUC can never decrease. Rule 2 compares with a
+fixed high-water mark, so small F1 losses cannot accumulate over several runs.
 
-Nothing wrote completed-ride outcomes anywhere retrainable before this.
-Added: `rideshare_api/training_capture_service.py` (Firestore Admin SDK
-write to `training_candidates`, same graceful-degradation pattern as
-`cost_share_service.py`) and a new endpoint,
-`POST /users/{user_id}/training-candidate`, in `main.py`.
+## Golden test set
 
-**One Flutter change still needed** to actually start collecting real
-data: `frontend/rideshare_app/lib/screens/rate_ride_screen.dart` already
-updates the rated user's stats in Firestore right after a rating is
-submitted (see its Firestore write around where `avgRating`,
-`completedTrips`, `cancellationRate`, `complaintCount`, `acceptanceRate`
-are read from `ratedUserData`). Right after that existing write
-succeeds, add one API call:
+The 4,000-record test split of the notebook. It is regenerated from seed 42 on
+every run and checked against a stored SHA-256 fingerprint; if the data ever
+differ, the run stops before training. `trust-v2.0` scores accuracy 0.9163 and
+ROC-AUC 0.9734 on it, the same as in Colab.
 
-```dart
-await http.post(
-  Uri.parse('$apiBaseUrl/users/$ratedUserId/training-candidate'),
-  headers: {'Content-Type': 'application/json'},
-  body: jsonEncode({
-    'ride_id': widget.rideId,
-    'avg_rating': updatedAvgRating,
-    'completed_trips': updatedCompletedTrips,
-    'cancellation_rate': updatedCancellationRate,
-    'sentiment_score': sentimentScore,
-    'complaint_count': updatedComplaintCount,
-    'account_age_days': accountAgeDays,
-    'acceptance_rate': updatedAcceptanceRate,
-  }),
-);
-```
+## Reproducibility
 
-Fire-and-forget is fine here (don't block the rating UX on it, and don't
-surface a failure to the user) — the endpoint already degrades
-gracefully server-side if Firestore capture is unavailable.
+With no new records, the pipeline's training step rebuilds `trust-v2.0`
+exactly: the same hyperparameters and identical predictions on all 4,000
+golden records (`python test_retrain_pipeline.py --full`).
 
-## Running it
+## Running locally
 
 ```bash
-cd retraining_pipeline
+cd ~/development/RP/retraining_pipeline
+source ../rideshare_api/venv/bin/activate
+pip install -r requirements.txt
 
-# report how many unconsumed candidates exist
-python3 retrain_trust_model.py --check
-
-# run the full pipeline (only proceeds past the 100-record trigger)
-python3 retrain_trust_model.py --run
-
-# run regardless of the trigger (testing / demonstration)
-python3 retrain_trust_model.py --run --force
-
-# regression test — no live Firestore needed
-python3 test_retrain_pipeline_dryrun.py
+python test_retrain_pipeline.py          # offline tests, about 2 minutes
+python retrain_trust_model.py --check    # how many validated records are waiting
+python retrain_trust_model.py --run      # retrain if at least 100 are waiting
 ```
 
-## Verification performed
+Without `MODEL_BUCKET`, models and state are written to `./store`
+(`store/models/trust/current`, `store/models/trust/versions`,
+`store/pipeline/pipeline_state.json`). The API's own `models/` folder is not
+changed by local runs.
 
-Ran `test_retrain_pipeline_dryrun.py` end-to-end against the real
-5,000-row dataset and the real production model, with 120 synthetic
-(but realistic — sampled from the real training-portion distribution)
-candidates standing in for live Firestore data (this sandboxed
-environment's network proxy blocks live Firestore access, the same
-limitation hit earlier for `cost_share_service.py` — confirmed working
-from the user's own machine instead there, and the same is expected to
-hold here once real candidates exist):
+## Limitations
 
-- Golden test set: exactly 1000 rows, 4000 in the training portion, 0
-  overlap — confirmed by assertion, not just eyeballing.
-- Filter stage correctly dropped 1 of 120 synthetic candidates
-  (insufficient history) and kept 119.
-- RandomizedSearchCV completed (best CV ROC-AUC 0.9766).
-- New model on the golden test set: accuracy 0.914, F1 0.9442, ROC-AUC
-  0.9774.
-- Current production model on the same golden test set: accuracy
-  0.926, F1 0.9530, ROC-AUC 0.9733.
-- **Not promoted** — new F1 (0.9442) fell more than the 0.005 tolerance
-  below current F1 (0.9530), despite a slightly higher ROC-AUC. This is
-  the correct, expected outcome for this specific synthetic batch (120
-  rows randomly resampled from the *training* distribution add little
-  new signal and mostly just dilute a well-tuned model) — the point of
-  this run was to prove the rejection path works and leaves the
-  production model untouched, not to force a promotion. Confirmed via
-  checksum: `trust_model_xgb.pkl` and `trust_scaler.pkl` were bit-for-bit
-  identical before and after the run.
-
-This exercised both branches of the deploy-if-better decision honestly
-— it would have been easy to only demonstrate the "promotes" case, but
-the "correctly declines to promote" case is the one that actually proves
-the safety gate works.
+- **Proxy labels.** No observed trust outcome exists, so new records are
+  labelled by the same formula that labelled the original dataset. Retraining
+  therefore adds no information the formula does not already contain; in tests
+  with 120 to 300 synthetic records, candidate and current models differed by
+  less than 0.001 ROC-AUC, which is within noise. The pipeline demonstrates the
+  mechanism of continuous learning; learning from real outcomes needs an
+  observed label.
+- **Trust model only.** The ride matching and cost models are not retrained.
+  The ride matching model was trained on trust scores from `trust-v2.0`; a
+  promoted trust model with a clearly different score distribution would call
+  for retraining it as well.
+- **Synthetic base data.** The 12,000 base rows are synthetic.

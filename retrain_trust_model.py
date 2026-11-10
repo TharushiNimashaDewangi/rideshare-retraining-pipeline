@@ -1,206 +1,135 @@
 """
-retrain_trust_model.py
+retrain_trust_model.py  (pipeline version 2)
 ─────────────────────────────────────────────────────────────
 Continuous retraining pipeline for the Trust Prediction Model.
 
-Implements all 9 stages required by the project's Continuous Learning
-Pipeline specification:
-  1. Export      -- pull unconsumed training_candidates from Firestore
-  2. Filter       -- data-quality gate (ranges, duplicates, missing fields)
-  3. Feature eng. -- build_trust_features(), copied verbatim from main.py
-  4. Label        -- derive a proxy trust_label (see label_formula.py)
-  5. Retrain      -- combine with the original dataset, RandomizedSearchCV
-                     hyperparameter tuning + 5-fold cross-validation
-  6. Evaluate     -- accuracy/precision/recall/F1/ROC-AUC/confusion matrix
-                     on a FIXED, held-out golden test set
-  7. Version      -- save the new model under models_versions/, timestamped
-  8. Compare      -- evaluate current production model on the SAME golden
-                     test set
-  9. Deploy       -- promote only if the new model does not regress
+Stages
+  1. Export    unconsumed training_candidates from Firestore
+  2. Validate  data-quality gate; duplicates removed
+  3. Trigger   continue only if at least 100 VALIDATED records exist
+  4. Label     proxy trust label (label_formula.py)
+  5. Retrain   the trust_model_v2.0.ipynb recipe on the 12,000 base
+               training rows plus the new records: SMOTE and
+               RobustScaler inside each of 5 CV folds,
+               RandomizedSearchCV over the same search space
+  6. Evaluate  on the fixed 4,000-record golden test set
+  7. Version   save the candidate (model, scaler, manifest), promoted or not
+  8. Compare   with the current production model on the same golden set
+  9. Deploy    promote only if the candidate passes the promotion rule
 
-Ground-truth labels: no real, independently-observed trust label exists
-anywhere in this system (Firestore stores only raw behavioural fields
-and the live model's own prediction). This pipeline derives a proxy
-label using the SAME reconstructed weighted formula the original
-dataset's own trust_label was built from -- see label_formula.py for
-the full derivation and the disclosed limitation this represents.
+Promotion rule (see decide_promotion)
+  A candidate replaces the production model only if
+    (a) its ROC-AUC is at least the current model's, and
+    (b) neither its ROC-AUC nor its F1 is more than TOLERANCE below
+        the best value any production model has reached.
+  Rule (b) compares with a fixed high-water mark, so repeated small
+  losses cannot add up, which the first version of this pipeline
+  allowed.
 
-Not run inline from the FastAPI request path. Retraining is a
-multi-second-to-minute batch job, unsuited to Cloud Run's
-request/response model -- run this manually, or wire `--check` /
-`--run` to a scheduler (e.g. Cloud Scheduler -> Cloud Run Job) later.
+Where things are stored
+  With MODEL_BUCKET set (Cloud Run Job): a Cloud Storage bucket.
+  Without it (development, tests): the local folder ./store.
+  The FastAPI service loads the trust model from the same bucket, so a
+  promoted model goes live without rebuilding the API image.
 
 Usage
------
-    python3 retrain_trust_model.py --check
-        Report how many unconsumed training candidates exist and exit.
-
-    python3 retrain_trust_model.py --run
-        Run the full pipeline IF >= 100 unconsumed candidates exist.
-
-    python3 retrain_trust_model.py --run --force
-        Run the full pipeline regardless of the 100-record trigger
-        (useful for testing / demonstrating the pipeline mechanics).
+  python retrain_trust_model.py --check   count validated candidates and exit
+  python retrain_trust_model.py --run     run if the trigger is met
+  python retrain_trust_model.py --run --force   run regardless of the trigger
 
 Research: A Trust-Aware Hybrid Architecture for
           Non-Commercial Peer-to-Peer Ride-Sharing
 Student:  K.T.N. Dewangi | 258216F | University of Moratuwa
 ─────────────────────────────────────────────────────────────
 """
-
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import logging
 import os
-import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
-import joblib
-import firebase_admin
-from firebase_admin import credentials, firestore
-from sklearn.model_selection import train_test_split, RandomizedSearchCV, StratifiedKFold
+import sklearn
+import xgboost
+import imblearn
+from imblearn.over_sampling import SMOTE
+from imblearn.pipeline import Pipeline as ImbPipeline
+from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
+                             precision_score, recall_score, roc_auc_score)
+from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold
 from sklearn.preprocessing import RobustScaler
-from sklearn.metrics import (
-    accuracy_score, precision_score, recall_score, f1_score,
-    roc_auc_score, confusion_matrix,
-)
 from xgboost import XGBClassifier
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from label_formula import derive_trust_label  # noqa: E402
+PIPELINE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(PIPELINE_DIR))
+from label_formula import derive_trust_label                                  # noqa: E402
+from model_store import (CURRENT_PREFIX, MODEL_FILES, STATE_KEY,              # noqa: E402
+                         VERSIONS_PREFIX, get_store)
+from trust_data import (BASE_FEATURES, ENGINEERED_FEATURES, SEED, TARGET,     # noqa: E402
+                        EXPECTED_GOLDEN_FINGERPRINT, build_trust_features,
+                        golden_fingerprint, load_base_data)
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-7s  %(message)s",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-7s  %(message)s")
 log = logging.getLogger("retrain_trust_model")
 
-RANDOM_STATE = 42
-MIN_NEW_RECORDS = 100
-TOLERANCE = 0.005  # a new model may be up to this much worse and still be promoted
+MIN_NEW_RECORDS = int(os.getenv("MIN_NEW_RECORDS", "100"))
+TOLERANCE = 0.005
 N_CV_FOLDS = 5
-N_SEARCH_ITER = 15
+N_SEARCH_ITER = int(os.getenv("N_SEARCH_ITER", "60"))     # 60 = same as the notebook
+BASELINE_DIR = PIPELINE_DIR / "baseline"                   # trust-v2.0 files shipped with the pipeline
+FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "rideshareapp-4d675")
+SERVICE_ACCOUNT_PATH_DEFAULT = PIPELINE_DIR.parent / "rideshare_api" / "serviceAccountKey.json"
 
-PIPELINE_DIR = Path(__file__).resolve().parent
-GOLDEN_TEST_PATH = PIPELINE_DIR / "golden_test_set.csv"
-GOLDEN_INDEX_PATH = PIPELINE_DIR / "golden_test_indices.json"
-STATE_PATH = PIPELINE_DIR / "pipeline_state.json"
-VERSIONS_DIR = PIPELINE_DIR / "models_versions"
-VERSIONS_DIR.mkdir(exist_ok=True)
-
-_RP_ROOT = PIPELINE_DIR.parent
-ORIGINAL_DATASET_PATH_DEFAULT = _RP_ROOT / "Colab implementation" / "InteractiveSheet_2026-04-30_04_15_32.xlsx"
-PRODUCTION_MODEL_PATH_DEFAULT = _RP_ROOT / "rideshare_api" / "models" / "trust_model_xgb.pkl"
-PRODUCTION_SCALER_PATH_DEFAULT = _RP_ROOT / "rideshare_api" / "models" / "trust_scaler.pkl"
-SERVICE_ACCOUNT_PATH_DEFAULT = _RP_ROOT / "rideshare_api" / "serviceAccountKey.json"
+PARAM_DIST = {                                             # trust_model_v2.0.ipynb, Cell 6
+    "clf__n_estimators":     [100, 200, 300, 400, 500],
+    "clf__max_depth":        [3, 4, 5, 6, 7, 8],
+    "clf__learning_rate":    [0.01, 0.03, 0.05, 0.08, 0.10, 0.15, 0.20],
+    "clf__subsample":        [0.60, 0.70, 0.80, 0.90, 1.00],
+    "clf__colsample_bytree": [0.60, 0.70, 0.80, 0.90, 1.00],
+    "clf__min_child_weight": [1, 2, 3, 5],
+    "clf__gamma":            [0, 0.05, 0.10, 0.20, 0.30],
+    "clf__reg_alpha":        [0, 0.01, 0.10, 0.50, 1.00],
+    "clf__reg_lambda":       [0.50, 1.00, 1.50, 2.00, 3.00],
+}
 
 
 # ════════════════════════════════════════════════════════════════
-# Feature engineering -- copied verbatim from rideshare_api/main.py's
-# build_trust_features(), same convention already used in both
-# federated_learning scripts, so retrained models see exactly the
-# same 13 features, same order, as production.
+# Firestore
 # ════════════════════════════════════════════════════════════════
-def build_trust_features(df: pd.DataFrame) -> np.ndarray:
-    avg_rating        = df["avg_rating"].to_numpy(dtype=float)
-    completed_trips   = df["completed_trips"].to_numpy(dtype=float)
-    cancellation_rate = df["cancellation_rate"].to_numpy(dtype=float)
-    sentiment_score    = df["sentiment_score"].to_numpy(dtype=float)
-    complaint_count    = df["complaint_count"].to_numpy(dtype=float)
-    account_age_days  = df["account_age_days"].to_numpy(dtype=float)
-    acceptance_rate    = df["acceptance_rate"].to_numpy(dtype=float)
-
-    log_trips           = np.log1p(completed_trips)
-    log_age              = np.log1p(account_age_days)
-    log_complaints       = np.log1p(complaint_count)
-    rating_x_acceptance  = avg_rating * acceptance_rate
-    cancel_x_complaints  = cancellation_rate * complaint_count
-    sentiment_x_rating    = sentiment_score * avg_rating
-
-    return np.column_stack([
-        avg_rating, completed_trips, cancellation_rate,
-        sentiment_score, complaint_count, account_age_days, acceptance_rate,
-        log_trips, log_age, log_complaints,
-        rating_x_acceptance, cancel_x_complaints, sentiment_x_rating,
-    ])
-
-
 def connect_firestore(service_account_path: Path):
-    if not service_account_path.exists():
-        log.warning("serviceAccountKey.json not found at %s — Firestore export "
-                     "disabled for this run.", service_account_path)
-        return None
+    """Local key file if present, otherwise the job's own identity (ADC)."""
     try:
+        import firebase_admin
+        from firebase_admin import credentials, firestore
         if not firebase_admin._apps:
-            cred = credentials.Certificate(str(service_account_path))
-            firebase_admin.initialize_app(cred)
+            if service_account_path.exists():
+                firebase_admin.initialize_app(credentials.Certificate(str(service_account_path)))
+            elif os.getenv("K_SERVICE") or os.getenv("CLOUD_RUN_JOB") or os.getenv("GOOGLE_APPLICATION_CREDENTIALS"):
+                firebase_admin.initialize_app(credentials.ApplicationDefault(),
+                                              {"projectId": FIREBASE_PROJECT_ID})
+            else:
+                log.warning("No Firestore credentials (no key file, not on Cloud Run) — export disabled.")
+                return None
         return firestore.client()
     except Exception as e:
         log.warning("Firestore connection failed: %s", e)
         return None
 
 
-def load_pipeline_state() -> dict:
-    if STATE_PATH.exists():
-        return json.loads(STATE_PATH.read_text())
-    return {"current_version": 0, "last_retrain_at": None, "history": []}
-
-
-def save_pipeline_state(state: dict):
-    STATE_PATH.write_text(json.dumps(state, indent=2, default=str))
-
-
-def get_golden_test_and_original_train(full_df: pd.DataFrame):
-    """
-    Stage 0 (implicit): the golden test set is carved out ONCE and
-    persisted to disk so it never changes across future retrains, no
-    matter how much new data accumulates -- this is what makes
-    "new model vs. current model" comparisons meaningful over time.
-
-    Reconstructed by ORIGINAL ROW INDEX, not by matching row content --
-    a content-based anti-join after a CSV round-trip is fragile (float
-    columns can lose enough precision in serialisation that an "exact
-    match" silently fails for most rows, which would make the "original
-    training portion" balloon back up toward the full dataset instead of
-    excluding the golden rows). Assumes the original dataset file's row
-    order never changes between runs, which holds for a static dataset.
-    """
-    if GOLDEN_TEST_PATH.exists() and GOLDEN_INDEX_PATH.exists():
-        log.info("Golden test set already exists at %s — reusing (never regenerated).",
-                  GOLDEN_TEST_PATH)
-        golden_test_df = pd.read_csv(GOLDEN_TEST_PATH)
-        golden_indices = json.loads(GOLDEN_INDEX_PATH.read_text())
-        valid_indices = [i for i in golden_indices if i in full_df.index]
-        original_train_df = full_df.drop(index=valid_indices).reset_index(drop=True)
-    else:
-        log.info("No golden test set found — carving one out now (one-time, permanent).")
-        train_idx, test_idx = train_test_split(
-            full_df.index.to_numpy(), test_size=0.2, random_state=RANDOM_STATE,
-            stratify=full_df["trust_label"],
-        )
-        golden_test_df = full_df.loc[test_idx].reset_index(drop=True)
-        original_train_df = full_df.loc[train_idx].reset_index(drop=True)
-        golden_test_df.to_csv(GOLDEN_TEST_PATH, index=False)
-        GOLDEN_INDEX_PATH.write_text(json.dumps(sorted(int(i) for i in test_idx)))
-        log.info("Golden test set saved: %d rows -> %s", len(golden_test_df), GOLDEN_TEST_PATH)
-
-    return golden_test_df.reset_index(drop=True), original_train_df.reset_index(drop=True)
-
-
 def export_new_candidates(db) -> pd.DataFrame:
-    """Stage 1: export every training_candidates document not yet
-    consumed by a prior successful retrain run."""
+    """Stage 1: every training_candidates document not yet consumed."""
     if db is None:
         return pd.DataFrame()
-    docs = list(db.collection("training_candidates").where("consumed", "==", False).stream())
     rows = []
-    for d in docs:
+    for d in db.collection("training_candidates").where("consumed", "==", False).stream():
         row = d.to_dict()
         row["_doc_id"] = d.id
         rows.append(row)
@@ -208,263 +137,339 @@ def export_new_candidates(db) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-REQUIRED_RANGES = {
+def mark_consumed(db, used_ids: list[str], rejected_ids: list[str], version: str):
+    """
+    Used records are marked consumed with the version that used them.
+    Records that failed validation are marked consumed and rejected, so
+    they are not exported and counted again on every later run.
+    """
+    if db is None:
+        return
+    updates = [(i, {"consumed": True, "consumed_by": version}) for i in used_ids]
+    updates += [(i, {"consumed": True, "rejected": True}) for i in rejected_ids]
+    for start in range(0, len(updates), 400):               # Firestore batch limit is 500
+        batch = db.batch()
+        for doc_id, fields in updates[start:start + 400]:
+            batch.update(db.collection("training_candidates").document(doc_id), fields)
+        batch.commit()
+    log.info("Marked %d candidate(s) consumed and %d rejected.", len(used_ids), len(rejected_ids))
+
+
+# ════════════════════════════════════════════════════════════════
+# Stage 2: validation
+# ════════════════════════════════════════════════════════════════
+REQUIRED_COLUMNS = ["user_id", "ride_id"] + BASE_FEATURES
+RANGES = {
     "avg_rating":        (1.0, 5.0),
     "cancellation_rate": (0.0, 1.0),
-    "sentiment_score":    (-1.0, 1.0),
-    "acceptance_rate":    (0.0, 1.0),
+    "sentiment_score":   (-1.0, 1.0),
+    "acceptance_rate":   (0.0, 1.0),
+    "completed_trips":   (1, None),      # at least one completed trip
+    "complaint_count":   (0, None),
+    "account_age_days":  (1, None),
 }
-REQUIRED_COLUMNS = [
-    "user_id", "ride_id", "avg_rating", "completed_trips", "cancellation_rate",
-    "sentiment_score", "complaint_count", "account_age_days", "acceptance_rate",
-]
 
 
 def filter_and_validate(df: pd.DataFrame):
-    """Stage 2: data-quality gate. Drops rows with missing required
-    fields, out-of-range values, duplicate ride_ids, or too little
-    account history to be a meaningful signal. Returns (clean_df, report)."""
+    """Returns (clean_df, rejected_doc_ids, report)."""
     n0 = len(df)
+    report = {"input_rows": n0, "dropped": {}, "output_rows": 0}
     if df.empty:
-        return df, {"input_rows": 0, "dropped": {}, "output_rows": 0}
+        return df, [], report
 
+    all_ids = df["_doc_id"].tolist() if "_doc_id" in df.columns else []
     missing_cols = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing_cols:
-        log.warning("Candidate batch missing column(s) entirely: %s", missing_cols)
-        return pd.DataFrame(), {"input_rows": n0, "dropped": {"missing_columns": n0}, "output_rows": 0}
+        log.warning("Candidate batch is missing column(s): %s", missing_cols)
+        report["dropped"]["missing_columns"] = n0
+        return pd.DataFrame(), all_ids, report
 
-    dropped = {}
+    df = df.copy()
+    for col in BASE_FEATURES:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    before = len(df)
     df = df.dropna(subset=REQUIRED_COLUMNS)
-    dropped["missing_values"] = n0 - len(df)
+    report["dropped"]["missing_or_non_numeric"] = before - len(df)
 
-    for col, (lo, hi) in REQUIRED_RANGES.items():
+    for col, (lo, hi) in RANGES.items():
         before = len(df)
-        df = df[(df[col] >= lo) & (df[col] <= hi)]
-        dropped[f"out_of_range_{col}"] = before - len(df)
+        mask = df[col] >= lo
+        if hi is not None:
+            mask &= df[col] <= hi
+        df = df[mask]
+        report["dropped"][f"out_of_range_{col}"] = before - len(df)
 
+    # One record per (rated user, ride). Several raters of the same ride
+    # produce near-identical snapshots of the same user; keep the latest.
     before = len(df)
-    df = df[df["completed_trips"] >= 1]
-    dropped["insufficient_history"] = before - len(df)
+    if "created_at" in df.columns:
+        df = df.sort_values("created_at", kind="stable", na_position="first")
+    df = df.drop_duplicates(subset=["user_id", "ride_id"], keep="last")
+    report["dropped"]["duplicate_user_ride"] = before - len(df)
 
-    before = len(df)
-    df = df.drop_duplicates(subset=["ride_id"], keep="last")
-    dropped["duplicate_ride_id"] = before - len(df)
-
-    return df.reset_index(drop=True), {"input_rows": n0, "dropped": dropped, "output_rows": len(df)}
-
-
-def mark_consumed(db, doc_ids: list[str]):
-    """Flip `consumed` on exported candidates so the next run's export
-    doesn't re-pull the same rows. Only called after a successful
-    retrain, so a failed run can safely be re-attempted."""
-    if db is None or not doc_ids:
-        return
-    batch = db.batch()
-    for doc_id in doc_ids:
-        batch.update(db.collection("training_candidates").document(doc_id), {"consumed": True})
-    batch.commit()
-    log.info("Marked %d training candidate(s) as consumed.", len(doc_ids))
+    df = df.reset_index(drop=True)
+    report["output_rows"] = len(df)
+    kept = set(df["_doc_id"]) if "_doc_id" in df.columns else set()
+    rejected = [i for i in all_ids if i not in kept]
+    return df, rejected, report
 
 
-def evaluate(model, scaler, X_raw: np.ndarray, y_true: np.ndarray) -> dict:
-    X_scaled = scaler.transform(X_raw)
-    y_pred = model.predict(X_scaled)
-    y_proba = model.predict_proba(X_scaled)[:, 1]
+# ════════════════════════════════════════════════════════════════
+# Models, metrics, store helpers
+# ════════════════════════════════════════════════════════════════
+def evaluate(model, scaler, X: pd.DataFrame, y_true: np.ndarray) -> dict:
+    Xs = scaler.transform(X)
+    prob = model.predict_proba(Xs)[:, 1]
+    pred = (prob >= 0.5).astype(int)
     return {
-        "accuracy":  round(float(accuracy_score(y_true, y_pred)), 4),
-        "precision": round(float(precision_score(y_true, y_pred, zero_division=0)), 4),
-        "recall":    round(float(recall_score(y_true, y_pred, zero_division=0)), 4),
-        "f1":        round(float(f1_score(y_true, y_pred, zero_division=0)), 4),
-        "roc_auc":   round(float(roc_auc_score(y_true, y_proba)), 4),
-        "confusion_matrix": confusion_matrix(y_true, y_pred).tolist(),
+        "accuracy":  round(float(accuracy_score(y_true, pred)), 4),
+        "precision": round(float(precision_score(y_true, pred, zero_division=0)), 4),
+        "recall":    round(float(recall_score(y_true, pred, zero_division=0)), 4),
+        "f1":        round(float(f1_score(y_true, pred, zero_division=0)), 4),
+        "roc_auc":   round(float(roc_auc_score(y_true, prob)), 4),
+        "confusion_matrix": confusion_matrix(y_true, pred).tolist(),
     }
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--check", action="store_true", help="Report unconsumed candidate count and exit")
-    ap.add_argument("--run", action="store_true", help="Run the full pipeline")
-    ap.add_argument("--force", action="store_true", help="Ignore the MIN_NEW_RECORDS trigger")
-    ap.add_argument("--data", default=str(ORIGINAL_DATASET_PATH_DEFAULT))
-    ap.add_argument("--production-model", default=str(PRODUCTION_MODEL_PATH_DEFAULT))
-    ap.add_argument("--production-scaler", default=str(PRODUCTION_SCALER_PATH_DEFAULT))
-    ap.add_argument("--service-account", default=str(SERVICE_ACCOUNT_PATH_DEFAULT))
-    args = ap.parse_args()
+def _dump(obj) -> bytes:
+    buf = io.BytesIO()
+    joblib.dump(obj, buf)
+    return buf.getvalue()
 
-    fh = logging.FileHandler(PIPELINE_DIR / "retrain_trust_model.log", mode="a")
-    fh.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-7s  %(message)s"))
-    log.addHandler(fh)
+
+def _load(data: bytes):
+    return joblib.load(io.BytesIO(data))
+
+
+def bootstrap_store(store) -> None:
+    """First run: install the shipped trust-v2.0 files as the production model."""
+    if all(store.exists(f"{CURRENT_PREFIX}/{f}") for f in MODEL_FILES):
+        return
+    log.info("Store has no production trust model — installing the baseline from %s.", BASELINE_DIR)
+    for f in MODEL_FILES:
+        data = (BASELINE_DIR / f).read_bytes()
+        store.write_bytes(f"{CURRENT_PREFIX}/{f}", data)
+        manifest = json.loads((BASELINE_DIR / "trust_model_manifest.json").read_text())
+        store.write_bytes(f"{VERSIONS_PREFIX}/{manifest['model_version']}/{f}", data)
+
+
+def load_current(store):
+    model = _load(store.read_bytes(f"{CURRENT_PREFIX}/trust_model_xgb.pkl"))
+    scaler = _load(store.read_bytes(f"{CURRENT_PREFIX}/trust_scaler.pkl"))
+    manifest = json.loads(store.read_bytes(f"{CURRENT_PREFIX}/trust_model_manifest.json"))
+    return model, scaler, manifest
+
+
+def load_state(store) -> dict:
+    if store.exists(STATE_KEY):
+        return json.loads(store.read_bytes(STATE_KEY))
+    return {"pipeline_version": 2, "retrain_count": 0, "production_version": None,
+            "best_metrics": None, "last_run_at": None, "history": []}
+
+
+def save_state(store, state: dict) -> None:
+    store.write_bytes(STATE_KEY, json.dumps(state, indent=2, default=str).encode())
+
+
+def decide_promotion(new: dict, current: dict, best: dict, tolerance: float = TOLERANCE):
+    """Returns (promote: bool, reasons: list[str])."""
+    reasons = []
+    if new["roc_auc"] < current["roc_auc"]:
+        reasons.append(f"ROC-AUC {new['roc_auc']:.4f} is below the current model's {current['roc_auc']:.4f}")
+    for metric in ("roc_auc", "f1"):
+        floor = round(best[metric] - tolerance, 4)
+        if new[metric] < floor:
+            reasons.append(f"{metric} {new[metric]:.4f} is more than {tolerance} below the best ever "
+                           f"({best[metric]:.4f})")
+    return (len(reasons) == 0), reasons
+
+
+def train_candidate(train_df: pd.DataFrame, n_iter: int = N_SEARCH_ITER):
+    """Stage 5. Returns (model, scaler, best_cv_auc, best_params)."""
+    X = build_trust_features(train_df)
+    y = train_df[TARGET].astype(int)
+
+    pipe = ImbPipeline([
+        ("smote", SMOTE(random_state=SEED)),
+        ("scaler", RobustScaler()),
+        ("clf", XGBClassifier(eval_metric="logloss", n_jobs=-1, random_state=SEED, verbosity=0)),
+    ])
+    cv = StratifiedKFold(n_splits=N_CV_FOLDS, shuffle=True, random_state=SEED)
+    search = RandomizedSearchCV(pipe, PARAM_DIST, n_iter=n_iter, cv=cv, scoring="roc_auc",
+                                random_state=SEED, n_jobs=-1, verbose=0)
+    log.info("RandomizedSearchCV: %d candidates x %d folds on %d rows (SMOTE inside each fold)...",
+             n_iter, N_CV_FOLDS, len(X))
+    search.fit(X, y)
+    best = search.best_estimator_
+    params = {k.replace("clf__", ""): (v.item() if hasattr(v, "item") else v)
+              for k, v in search.best_params_.items()}
+    return best.named_steps["clf"], best.named_steps["scaler"], float(search.best_score_), params
+
+
+# ════════════════════════════════════════════════════════════════
+# Main
+# ════════════════════════════════════════════════════════════════
+def run(args, store=None, db="auto") -> dict:
+    """Runs the pipeline and returns a summary dict (also printed as JSON)."""
+    now = datetime.now(timezone.utc)
+    store = store or get_store()
     log.info("=" * 70)
-    log.info("Retraining pipeline invoked at %s (args: %s)",
-              datetime.now(timezone.utc).isoformat(), vars(args))
+    log.info("Retraining pipeline v2 started at %s | store: %s", now.isoformat(), store.description)
 
-    db = connect_firestore(Path(args.service_account))
-    state = load_pipeline_state()
+    if db == "auto":
+        db = connect_firestore(Path(args.service_account))
 
-    # ── Stage 1: export ──────────────────────────────────────────
-    raw_candidates = export_new_candidates(db)
-    n_new = len(raw_candidates)
+    # ── Stage 1 + 2: export, validate ───────────────────────────
+    raw = export_new_candidates(db)
+    clean, rejected_ids, filter_report = filter_and_validate(raw)
+    n_valid = len(clean)
+    log.info("Validation: %s", filter_report)
 
-    if args.check:
-        msg = f"{n_new} unconsumed training candidate(s) available (trigger threshold: {MIN_NEW_RECORDS})"
-        log.info(msg)
-        print(msg)
-        return
+    if args.check or not args.run:
+        summary = {"action": "check", "exported": len(raw), "validated": n_valid,
+                   "trigger_threshold": MIN_NEW_RECORDS, "would_run": n_valid >= MIN_NEW_RECORDS}
+        print(json.dumps(summary, indent=2))
+        return summary
 
-    if not args.run:
-        print("Nothing to do — pass --check or --run.")
-        return
+    # ── Stage 3: trigger on VALIDATED records ───────────────────
+    if n_valid < MIN_NEW_RECORDS and not args.force:
+        summary = {"action": "skipped", "exported": len(raw), "validated": n_valid,
+                   "trigger_threshold": MIN_NEW_RECORDS,
+                   "reason": f"only {n_valid} validated record(s); {MIN_NEW_RECORDS} needed"}
+        log.info("Skipping retrain: %s.", summary["reason"])
+        print(json.dumps(summary, indent=2))
+        return summary
+    if n_valid == 0:
+        summary = {"action": "skipped", "exported": len(raw), "validated": 0,
+                   "reason": "no valid candidates"}
+        print(json.dumps(summary, indent=2))
+        return summary
 
-    if n_new < MIN_NEW_RECORDS and not args.force:
-        msg = (f"Only {n_new} new candidate(s), below the {MIN_NEW_RECORDS}-record trigger. "
-               f"Skipping retrain. Pass --force to retrain anyway.")
-        log.info(msg)
-        print(msg)
-        return
+    # ── Base data and golden test set ───────────────────────────
+    base_train_df, golden_df = load_base_data()
+    fp = golden_fingerprint(golden_df)
+    if fp != EXPECTED_GOLDEN_FINGERPRINT:
+        raise RuntimeError("Golden test set fingerprint mismatch: the regenerated base dataset "
+                           "differs from the one trust-v2.0 was evaluated on. Aborting.")
+    X_golden, y_golden = build_trust_features(golden_df), golden_df[TARGET].to_numpy(dtype=int)
 
-    # ── Stage 2: filter / validate ──────────────────────────────
-    clean_candidates, filter_report = filter_and_validate(raw_candidates)
-    log.info("Filter report: %s", filter_report)
-    if clean_candidates.empty:
-        msg = "No valid candidates survived filtering — aborting retrain."
-        log.warning(msg)
-        print(msg)
-        return
+    # ── Current production model ────────────────────────────────
+    bootstrap_store(store)
+    cur_model, cur_scaler, cur_manifest = load_current(store)
+    current_version = cur_manifest.get("model_version", "unknown")
+    current_metrics = evaluate(cur_model, cur_scaler, X_golden, y_golden)
+    log.info("Current production model %s on the golden set: %s", current_version, current_metrics)
 
-    # ── golden test set + original training portion ────────────
-    full_original_df = pd.read_excel(args.data)
-    golden_test_df, original_train_df = get_golden_test_and_original_train(full_original_df)
+    state = load_state(store)
+    if state["best_metrics"] is None:
+        state["best_metrics"] = {"roc_auc": current_metrics["roc_auc"], "f1": current_metrics["f1"],
+                                 "version": current_version}
+        state["production_version"] = current_version
+    best = state["best_metrics"]
 
-    # ── Stage 3+4: feature engineering + proxy label derivation ─
-    new_labels, new_scores = derive_trust_label(
-        clean_candidates["avg_rating"], clean_candidates["completed_trips"],
-        clean_candidates["cancellation_rate"], clean_candidates["sentiment_score"],
-        clean_candidates["complaint_count"], clean_candidates["account_age_days"],
-        clean_candidates["acceptance_rate"],
-    )
-    clean_candidates = clean_candidates.copy()
-    clean_candidates["trust_label"] = new_labels
-    clean_candidates["trust_score"] = new_scores
-    log.info("Derived proxy labels for %d new candidate(s): positive rate %.3f",
-              len(clean_candidates), float(np.mean(new_labels)))
+    # ── Stage 4: proxy labels ───────────────────────────────────
+    labels, scores = derive_trust_label(*[clean[c] for c in BASE_FEATURES])
+    clean = clean.copy()
+    clean[TARGET] = labels
+    log.info("Proxy labels for %d new record(s): %.1f%% trustworthy.", n_valid, 100 * float(np.mean(labels)))
 
-    combined_df = pd.concat([original_train_df, clean_candidates], ignore_index=True, sort=False)
-    X_train_raw = build_trust_features(combined_df)
-    y_train = combined_df["trust_label"].to_numpy(dtype=int)
+    # ── Stage 5: retrain ────────────────────────────────────────
+    combined = pd.concat([base_train_df[BASE_FEATURES + [TARGET]],
+                          clean[BASE_FEATURES + [TARGET]]], ignore_index=True)
+    new_model, new_scaler, best_cv_auc, best_params = train_candidate(combined, args.n_iter)
 
-    X_golden_raw = build_trust_features(golden_test_df)
-    y_golden = golden_test_df["trust_label"].to_numpy(dtype=int)
+    # ── Stage 6: evaluate ───────────────────────────────────────
+    new_metrics = evaluate(new_model, new_scaler, X_golden, y_golden)
+    log.info("Candidate on the golden set: %s", new_metrics)
 
-    # ── Stage 5 retrain: scaler + CV hyperparameter tuning ──────
-    scaler = RobustScaler().fit(X_train_raw)
-    X_train_scaled = scaler.transform(X_train_raw)
+    # ── Stage 8 + 9 decision ────────────────────────────────────
+    promote, reasons = decide_promotion(new_metrics, current_metrics, best)
 
-    pos_weight = float((y_train == 0).sum()) / max(float((y_train == 1).sum()), 1.0)
-    param_dist = {
-        "n_estimators":     [100, 150, 200, 300],
-        "max_depth":        [3, 4, 5, 6],
-        "learning_rate":    [0.01, 0.05, 0.1, 0.2],
-        "subsample":        [0.7, 0.8, 0.9, 1.0],
-        "colsample_bytree": [0.7, 0.8, 0.9, 1.0],
-        "scale_pos_weight": [1.0, pos_weight],
+    # ── Stage 7: version (always saved) ─────────────────────────
+    state["retrain_count"] += 1
+    base_version = cur_manifest.get("base_version") or current_version.split("-r")[0]
+    version = f"{base_version}-r{state['retrain_count']}"
+    model_bytes, scaler_bytes = _dump(new_model), _dump(new_scaler)
+    manifest = {
+        "model_name": "trust_prediction",
+        "model_version": version,
+        "base_version": base_version,
+        "parent_version": current_version,
+        "produced_by": "retraining_pipeline/retrain_trust_model.py (pipeline v2)",
+        "trained_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "algorithm": "XGBoost (tuned with RandomizedSearchCV, SMOTE inside each CV fold)",
+        "n_rows": int(len(combined)),
+        "n_base_training_rows": int(len(base_train_df)),
+        "n_new_records": int(n_valid),
+        "seed": SEED,
+        "features": ENGINEERED_FEATURES,
+        "output": "trust_score = P(trustworthy); tiers high >= 0.70, medium >= 0.40, low < 0.40",
+        "tier_thresholds": {"high": 0.70, "medium": 0.40},
+        "training_ranges": cur_manifest.get("training_ranges"),
+        "best_params": best_params,
+        "best_cv_auc": round(best_cv_auc, 4),
+        "test_metrics_threshold_0_5": {"Accuracy": new_metrics["accuracy"], "Precision": new_metrics["precision"],
+                                       "Recall": new_metrics["recall"], "F1": new_metrics["f1"],
+                                       "ROC-AUC": new_metrics["roc_auc"]},
+        "golden_test_set": {"n": int(len(golden_df)), "fingerprint_sha256": fp},
+        "model_file_md5": hashlib.md5(model_bytes).hexdigest(),
+        "library_versions": {"scikit-learn": sklearn.__version__, "xgboost": xgboost.__version__,
+                             "imbalanced-learn": imblearn.__version__},
     }
-    base_model = XGBClassifier(
-        objective="binary:logistic", eval_metric="logloss",
-        random_state=RANDOM_STATE, n_jobs=1,
-    )
-    cv = StratifiedKFold(n_splits=N_CV_FOLDS, shuffle=True, random_state=RANDOM_STATE)
-    search = RandomizedSearchCV(
-        # n_jobs=1 (not -1): on macOS + Python 3.13, joblib's multiprocessing
-        # backend spawning parallel worker processes for CV triggers a
-        # benign-but-noisy "ResourceTracker ChildProcessError" at interpreter
-        # shutdown. The dataset here is small (a few thousand rows), so
-        # running the search single-process costs a few extra seconds, not
-        # minutes, and removes the noise entirely.
-        base_model, param_distributions=param_dist, n_iter=N_SEARCH_ITER,
-        scoring="roc_auc", cv=cv, random_state=RANDOM_STATE, n_jobs=1, verbose=0,
-    )
-    log.info("Running RandomizedSearchCV (%d iters, %d-fold CV, scoring=roc_auc) on %d rows...",
-              N_SEARCH_ITER, N_CV_FOLDS, len(X_train_scaled))
-    search.fit(X_train_scaled, y_train)
-    new_model = search.best_estimator_
-    log.info("Best CV ROC-AUC: %.4f | best params: %s", search.best_score_, search.best_params_)
+    files = {"trust_model_xgb.pkl": model_bytes, "trust_scaler.pkl": scaler_bytes,
+             "trust_model_manifest.json": json.dumps(manifest, indent=2).encode()}
+    for name, data in files.items():
+        store.write_bytes(f"{VERSIONS_PREFIX}/{version}/{name}", data)
 
-    # ── Stage 6 evaluate on the fixed golden test set ───────────
-    new_metrics = evaluate(new_model, scaler, X_golden_raw, y_golden)
-    log.info("New model metrics (golden test set): %s", new_metrics)
-
-    # ── Stage 8 compare: current production model, same golden set ──
-    current_model = joblib.load(args.production_model)
-    current_scaler = joblib.load(args.production_scaler)
-    current_metrics = evaluate(current_model, current_scaler, X_golden_raw, y_golden)
-    log.info("Current production model metrics (golden test set): %s", current_metrics)
-
-    promote = (
-        new_metrics["roc_auc"] >= current_metrics["roc_auc"] - TOLERANCE and
-        new_metrics["f1"]      >= current_metrics["f1"] - TOLERANCE
-    )
-
-    # ── Stage 7 version: always save the new candidate model ────
-    state["current_version"] = state.get("current_version", 0) + 1
-    version = state["current_version"]
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    model_path = VERSIONS_DIR / f"trust_model_xgb_v{version}_{timestamp}.pkl"
-    scaler_path = VERSIONS_DIR / f"trust_scaler_v{version}_{timestamp}.pkl"
-    joblib.dump(new_model, model_path)
-    joblib.dump(scaler, scaler_path)
-
-    run_record = {
-        "version": version,
-        "timestamp": timestamp,
-        "n_new_candidates_used": len(clean_candidates),
-        "n_total_training_rows": len(combined_df),
-        "filter_report": filter_report,
-        "best_cv_roc_auc": round(float(search.best_score_), 4),
-        "best_params": search.best_params_,
-        "new_model_metrics": new_metrics,
-        "current_model_metrics": current_metrics,
-        "promoted": bool(promote),
-        "model_version_path": str(model_path),
-        "scaler_version_path": str(scaler_path),
-    }
-
-    # ── Stage 9 deploy-if-better ─────────────────────────────────
+    # ── Stage 9: deploy if it passes ────────────────────────────
     if promote:
-        backup_model_path = VERSIONS_DIR / f"trust_model_xgb_PREVIOUS_before_v{version}.pkl"
-        backup_scaler_path = VERSIONS_DIR / f"trust_scaler_PREVIOUS_before_v{version}.pkl"
-        shutil.copy2(args.production_model, backup_model_path)
-        shutil.copy2(args.production_scaler, backup_scaler_path)
-
-        tmp_model = Path(str(args.production_model) + ".tmp")
-        tmp_scaler = Path(str(args.production_scaler) + ".tmp")
-        joblib.dump(new_model, tmp_model)
-        joblib.dump(scaler, tmp_scaler)
-        os.replace(tmp_model, args.production_model)
-        os.replace(tmp_scaler, args.production_scaler)
-
-        log.info("PROMOTED: v%d deployed to production (previous backed up to %s).",
-                  version, backup_model_path)
-        run_record["deployment"] = "promoted"
+        # The manifest is written last: the API watches it to detect a new model.
+        for name in ("trust_model_xgb.pkl", "trust_scaler.pkl", "trust_model_manifest.json"):
+            store.write_bytes(f"{CURRENT_PREFIX}/{name}", files[name])
+        state["production_version"] = version
+        if new_metrics["roc_auc"] > best["roc_auc"] or (new_metrics["roc_auc"] == best["roc_auc"]
+                                                        and new_metrics["f1"] > best["f1"]):
+            state["best_metrics"] = {"roc_auc": new_metrics["roc_auc"], "f1": new_metrics["f1"],
+                                     "version": version}
+        log.info("PROMOTED: %s is now the production trust model (was %s).", version, current_version)
     else:
-        log.info(
-            "NOT PROMOTED: v%d does not clear the no-regression bar "
-            "(new roc_auc=%.4f vs current=%.4f; new f1=%.4f vs current=%.4f; tolerance=%.3f). "
-            "Production model left unchanged.",
-            version, new_metrics["roc_auc"], current_metrics["roc_auc"],
-            new_metrics["f1"], current_metrics["f1"], TOLERANCE,
-        )
-        run_record["deployment"] = "rejected"
+        log.info("NOT PROMOTED: %s kept in versions/ only. %s", version, "; ".join(reasons))
 
-    state["last_retrain_at"] = datetime.now(timezone.utc).isoformat()
-    state.setdefault("history", []).append(run_record)
-    save_pipeline_state(state)
+    record = {
+        "version": version, "run_at_utc": manifest["trained_at_utc"],
+        "exported": int(len(raw)), "validated": int(n_valid), "filter_report": filter_report,
+        "new_positive_rate": round(float(np.mean(labels)), 4),
+        "n_total_training_rows": int(len(combined)),
+        "best_cv_auc": round(best_cv_auc, 4), "best_params": best_params,
+        "candidate_metrics": new_metrics,
+        "current_version": current_version, "current_metrics": current_metrics,
+        "best_metrics_before": best,
+        "promoted": bool(promote), "rejection_reasons": reasons,
+        "production_version_after": state["production_version"],
+    }
+    state["last_run_at"] = now.isoformat()
+    state["history"].append(record)
+    save_state(store, state)
 
-    if "_doc_id" in clean_candidates.columns:
-        mark_consumed(db, clean_candidates["_doc_id"].dropna().tolist())
+    if "_doc_id" in clean.columns:
+        mark_consumed(db, clean["_doc_id"].dropna().tolist(), rejected_ids, version)
 
-    print(json.dumps(run_record, indent=2, default=str))
+    summary = {"action": "retrained", **record}
+    print(json.dumps(summary, indent=2, default=str))
     log.info("Retraining pipeline run complete.")
+    return summary
+
+
+def build_arg_parser():
+    ap = argparse.ArgumentParser(description="Trust model retraining pipeline (v2)")
+    ap.add_argument("--check", action="store_true", help="count validated candidates and exit")
+    ap.add_argument("--run", action="store_true", help="run the pipeline if the trigger is met")
+    ap.add_argument("--force", action="store_true", help="ignore the 100-record trigger")
+    ap.add_argument("--n-iter", type=int, default=N_SEARCH_ITER, help="RandomizedSearchCV candidates")
+    ap.add_argument("--service-account", default=str(SERVICE_ACCOUNT_PATH_DEFAULT))
+    return ap
 
 
 if __name__ == "__main__":
-    main()
+    run(build_arg_parser().parse_args())

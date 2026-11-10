@@ -1,0 +1,5 @@
+# Extra dependency for the retraining pipeline module only.
+# Everything else (numpy, pandas, scikit-learn, xgboost, joblib,
+# firebase-admin) is already pinned in rideshare_api/requirements.txt --
+# only openpyxl (needed by pandas to read the .xlsx dataset) is new.
+openpyxl>=3.1

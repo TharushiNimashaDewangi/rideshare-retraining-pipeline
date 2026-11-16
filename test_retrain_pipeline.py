@@ -154,5 +154,87 @@ if "--full" in sys.argv:
     check(params == base_manifest["best_params"] and diff < 1e-6,
           f"with no new data the pipeline rebuilds trust-v2.0 exactly (same parameters, max probability difference {diff:.1e})")
 
+# ── Candidate collection setting and the cloud-test seeding script ──
+import seed_test_candidates as seeder                                   # noqa: E402
+
+check(rtm.TRAINING_COLLECTION == "training_candidates",
+      "by default candidates are read from the real 'training_candidates' collection")
+
+
+class _FakeDoc:
+    def __init__(self, doc_id, data):
+        self.id, self._data = doc_id, data
+
+    def to_dict(self):
+        return dict(self._data)
+
+
+class _FakeCollection:
+    def __init__(self, db, name):
+        self.db, self.name = db, name
+
+    def where(self, field, op, value):
+        return self
+
+    def stream(self):
+        return [_FakeDoc(i, d) for i, d in self.db.data.get(self.name, {}).items() if d.get("consumed") is False]
+
+    def document(self, doc_id):
+        return (self.name, doc_id)
+
+
+class _FakeBatch:
+    def __init__(self, db):
+        self.db = db
+
+    def update(self, ref, fields):
+        self.db.data[ref[0]][ref[1]].update(fields)
+
+    def commit(self):
+        pass
+
+
+class _FakeFirestore:
+    def __init__(self, data):
+        self.data = data
+
+    def collection(self, name):
+        return _FakeCollection(self, name)
+
+    def batch(self):
+        return _FakeBatch(self)
+
+
+import importlib                                                        # noqa: E402
+fresh = importlib.reload(importlib.import_module("retrain_trust_model"))
+fake = _FakeFirestore({"training_candidates": {"real_1": {"consumed": False}},
+                       "training_candidates_test": {"t_1": {"consumed": False}, "t_2": {"consumed": False}}})
+saved_collection = fresh.TRAINING_COLLECTION
+fresh.TRAINING_COLLECTION = "training_candidates_test"
+exported = fresh.export_new_candidates(fake)
+fresh.mark_consumed(fake, ["t_1"], ["t_2"], "trust-v2.0-r1")
+fresh.TRAINING_COLLECTION = saved_collection
+check(sorted(exported["_doc_id"]) == ["t_1", "t_2"], "with TRAINING_COLLECTION set, export reads only the test collection")
+check(fake.data["training_candidates"]["real_1"] == {"consumed": False}
+      and fake.data["training_candidates_test"]["t_1"].get("consumed_by") == "trust-v2.0-r1"
+      and fake.data["training_candidates_test"]["t_2"].get("rejected") is True,
+      "consumed marks go to the test collection; the real collection is untouched")
+
+test_rows = seeder.build_test_candidates(120)
+test_clean, test_rejected, _ = rtm.filter_and_validate(test_rows.assign(_doc_id=[f"d{i}" for i in range(120)]))
+check(len(test_clean) == 120 and not test_rejected, "the 120 seeded test candidates all pass validation")
+overlap = pd.merge(test_rows[td.BASE_FEATURES].round(6), golden_df[td.BASE_FEATURES].round(6), how="inner")
+check(len(overlap) == 0, "no seeded test candidate is a copy of a golden test record")
+doc = seeder.to_document(test_rows.iloc[0])
+check(doc["source"] == "pipeline_cloud_test" and doc["is_test"] is True and doc["consumed"] is False
+      and isinstance(doc["completed_trips"], int), "seeded documents are labelled as test data, with integer counts")
+try:
+    seeder.require_test_collection("training_candidates")
+    guarded = False
+except SystemExit:
+    guarded = True
+check(guarded and seeder.require_test_collection("training_candidates_test") == "training_candidates_test",
+      "the seeding script refuses to touch the real collection")
+
 print(f"\n{sum(PASSED)}/{len(PASSED)} checks passed")
 sys.exit(0 if all(PASSED) else 1)

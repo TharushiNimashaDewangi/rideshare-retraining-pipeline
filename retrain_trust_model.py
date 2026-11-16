@@ -86,6 +86,11 @@ N_CV_FOLDS = 5
 N_SEARCH_ITER = int(os.getenv("N_SEARCH_ITER", "60"))     # 60 = same as the notebook
 BASELINE_DIR = PIPELINE_DIR / "baseline"                   # trust-v2.0 files shipped with the pipeline
 FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "rideshareapp-4d675")
+# Firestore collection the candidates are read from. The default is the
+# collection the API writes to. An end-to-end test points one run at a
+# separate collection (training_candidates_test) so that test records
+# never mix with real ones; the model's manifest records which was used.
+TRAINING_COLLECTION = os.getenv("TRAINING_COLLECTION", "training_candidates").strip() or "training_candidates"
 SERVICE_ACCOUNT_PATH_DEFAULT = PIPELINE_DIR.parent / "rideshare_api" / "serviceAccountKey.json"
 
 PARAM_DIST = {                                             # trust_model_v2.0.ipynb, Cell 6
@@ -125,15 +130,16 @@ def connect_firestore(service_account_path: Path):
 
 
 def export_new_candidates(db) -> pd.DataFrame:
-    """Stage 1: every training_candidates document not yet consumed."""
+    """Stage 1: every document in TRAINING_COLLECTION not yet consumed."""
     if db is None:
         return pd.DataFrame()
     rows = []
-    for d in db.collection("training_candidates").where("consumed", "==", False).stream():
+    for d in db.collection(TRAINING_COLLECTION).where("consumed", "==", False).stream():
         row = d.to_dict()
         row["_doc_id"] = d.id
         rows.append(row)
-    log.info("Exported %d unconsumed training candidate(s) from Firestore.", len(rows))
+    log.info("Exported %d unconsumed training candidate(s) from Firestore collection '%s'.",
+             len(rows), TRAINING_COLLECTION)
     return pd.DataFrame(rows)
 
 
@@ -150,7 +156,7 @@ def mark_consumed(db, used_ids: list[str], rejected_ids: list[str], version: str
     for start in range(0, len(updates), 400):               # Firestore batch limit is 500
         batch = db.batch()
         for doc_id, fields in updates[start:start + 400]:
-            batch.update(db.collection("training_candidates").document(doc_id), fields)
+            batch.update(db.collection(TRAINING_COLLECTION).document(doc_id), fields)
         batch.commit()
     log.info("Marked %d candidate(s) consumed and %d rejected.", len(used_ids), len(rejected_ids))
 
@@ -402,6 +408,7 @@ def run(args, store=None, db="auto") -> dict:
         "n_rows": int(len(combined)),
         "n_base_training_rows": int(len(base_train_df)),
         "n_new_records": int(n_valid),
+        "candidate_collection": TRAINING_COLLECTION,
         "seed": SEED,
         "features": ENGINEERED_FEATURES,
         "output": "trust_score = P(trustworthy); tiers high >= 0.70, medium >= 0.40, low < 0.40",
@@ -438,6 +445,7 @@ def run(args, store=None, db="auto") -> dict:
 
     record = {
         "version": version, "run_at_utc": manifest["trained_at_utc"],
+        "candidate_collection": TRAINING_COLLECTION,
         "exported": int(len(raw)), "validated": int(n_valid), "filter_report": filter_report,
         "new_positive_rate": round(float(np.mean(labels)), 4),
         "n_total_training_rows": int(len(combined)),
